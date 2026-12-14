@@ -69,7 +69,7 @@ pub(crate) use include::same_name;
 pub use include::{Include, Shown, TableFilter};
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
-pub use properties::{Properties, Property};
+pub use properties::{Properties, Property, SqlServerAuthentication};
 #[cfg(test)]
 pub(crate) use snowflake::mock as snowflake_mock;
 #[cfg(test)]

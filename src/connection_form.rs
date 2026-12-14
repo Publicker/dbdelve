@@ -1205,7 +1205,14 @@ impl ConnectionForm {
     }
 
     pub(crate) fn server(&self, cx: &App) -> Result<ServerConfig, String> {
-        self.server_requiring(&["Username"], cx)
+        // Microsoft Entra's identity is in the access token; no SQL username
+        // is needed. The default SQL login still requires one.
+        let entra = self.engine == Engine::SqlServer
+            && typed_driver_properties(self.target(), &self.properties.read(cx).value())?
+                .sql_server_authentication
+                == crate::db::SqlServerAuthentication::Entra;
+        let required: &[&str] = if entra { &[] } else { &["Username"] };
+        self.server_requiring(required, cx)
     }
 
     /// The server fields, with the host and whichever of `required` always

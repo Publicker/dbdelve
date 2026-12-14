@@ -16,6 +16,8 @@ pub enum Property {
     ApplicationName,
     /// How long dialing the server may take, in whole seconds.
     ConnectTimeout,
+    /// Use a Microsoft Entra access token instead of SQL Server credentials.
+    SqlServerAuthentication,
 }
 
 impl Property {
@@ -24,8 +26,17 @@ impl Property {
         match self {
             Self::ApplicationName => "application_name",
             Self::ConnectTimeout => "connect_timeout",
+            Self::SqlServerAuthentication => "authentication",
         }
     }
+}
+
+/// The SQL Server authentication mode. Azure CLI supplies an Entra token at login.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SqlServerAuthentication {
+    #[default]
+    SqlPassword,
+    Entra,
 }
 
 /// The longest an application name may be, in bytes. Postgres truncates at 63
@@ -40,6 +51,7 @@ pub struct Properties {
     pub application_name: Option<String>,
     /// Whole seconds, 1 to 600.
     pub connect_timeout: Option<u32>,
+    pub sql_server_authentication: SqlServerAuthentication,
 }
 
 impl Properties {
@@ -82,6 +94,15 @@ impl Properties {
                         ));
                     }
                     properties.application_name = Some(value.to_string());
+                }
+                Property::SqlServerAuthentication => {
+                    properties.sql_server_authentication = match value {
+                        "entra" => SqlServerAuthentication::Entra,
+                        "sql_server" => SqlServerAuthentication::SqlPassword,
+                        _ => return Err(format!(
+                            "Driver property `{key}` must be `entra` or `sql_server`."
+                        )),
+                    };
                 }
                 Property::ConnectTimeout => {
                     let seconds = value
@@ -138,6 +159,8 @@ impl Properties {
                 .map(|name| (Property::ApplicationName, name.clone())),
             self.connect_timeout
                 .map(|seconds| (Property::ConnectTimeout, seconds.to_string())),
+            (self.sql_server_authentication == SqlServerAuthentication::Entra)
+                .then(|| (Property::SqlServerAuthentication, "entra".to_string())),
         ]
         .into_iter()
         .flatten()
@@ -217,7 +240,7 @@ mod tests {
                 Engine::Postgres | Engine::MySql | Engine::MariaDb => {
                     &[Property::ApplicationName, Property::ConnectTimeout]
                 }
-                Engine::SqlServer => &[Property::ApplicationName],
+                Engine::SqlServer => &[Property::ApplicationName, Property::SqlServerAuthentication],
                 _ => &[],
             };
             assert_eq!(allowed, expected, "{engine:?}");
@@ -265,6 +288,28 @@ mod tests {
         let keys: Vec<_> = parsed.stored().into_iter().map(|(key, _)| key).collect();
         assert_eq!(keys, ["application_name", "connect_timeout"]);
         assert_eq!(Properties::default().stored(), []);
+    }
+
+    #[test]
+    fn sql_server_entra_authentication_round_trips() {
+        let properties = Properties::from_lines(
+            Engine::SqlServer,
+            "authentication = entra\napplication_name = DBDelve",
+        ).unwrap();
+        assert_eq!(properties.sql_server_authentication, SqlServerAuthentication::Entra);
+        assert_eq!(properties.lines(), "application_name = DBDelve\nauthentication = entra");
+        assert_eq!(
+            Properties::from_lines(Engine::SqlServer, &properties.lines()),
+            Ok(properties)
+        );
+        assert!(Properties::from_lines(Engine::Postgres, "authentication = entra").is_err());
+        assert!(Properties::from_lines(Engine::SqlServer, "authentication = wrong").is_err());
+        assert_eq!(
+            Properties::from_lines(Engine::SqlServer, "authentication = sql_server")
+                .unwrap()
+                .sql_server_authentication,
+            SqlServerAuthentication::SqlPassword
+        );
     }
 
     #[test]

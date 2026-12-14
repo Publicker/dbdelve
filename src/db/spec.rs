@@ -1519,7 +1519,7 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
     takes_service: false,
     takes_startup_script: true,
     keeps_alive: true,
-    driver_properties: &[Property::ApplicationName],
+    driver_properties: &[Property::ApplicationName, Property::SqlServerAuthentication],
     resolves_srv: false,
     system_databases: &["master", "tempdb", "model", "msdb"],
     // `image` is the legacy binary type here; elsewhere it is a name anyone

@@ -17,6 +17,7 @@
 
 use std::collections::HashSet;
 use std::net::{Shutdown, SocketAddr};
+use std::path::Path;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Cell, Column, DbError, EditTarget, Engine, ExportDdl, Fetch,
     GraphCancel, Index, QueryResult, Reference, RelationKind, Row, RowMatch, SchemaGraph, Sending,
-    ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog, assemble_databases,
+    PasswordCommand, ServerConfig, SqlServerAuthentication, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog, assemble_databases,
     assemble_foreign_keys, assemble_references, assemble_schema_graph, assemble_sequences,
     assemble_structure, create_table, plain_error, required_cell, schema_literals,
     split_foreign_keys, terminated,
@@ -637,8 +638,13 @@ fn config(server: &ServerConfig, encryption: EncryptionLevel) -> Config {
         config.database(&server.database);
     }
     config.application_name(application_name_of(server));
-    // Sent as typed, blank included: cloud IAM issues a token or nothing.
-    config.authentication(AuthMethod::sql_server(&server.user, &server.password));
+    let authentication = match server.properties.sql_server_authentication {
+        SqlServerAuthentication::SqlPassword => {
+            AuthMethod::sql_server(&server.user, &server.password)
+        }
+        SqlServerAuthentication::Entra => AuthMethod::aad_token(&server.password),
+    };
+    config.authentication(authentication);
     config.encryption(encryption);
     match (server.sslmode, &server.root_certificate) {
         (SslMode::VerifyCa | SslMode::VerifyFull, Some(path)) => {
@@ -648,6 +654,19 @@ fn config(server: &ServerConfig, encryption: EncryptionLevel) -> Config {
         (SslMode::Disable | SslMode::Prefer | SslMode::Require, _) => config.trust_cert(),
     }
     config
+}
+
+/// Use the Azure CLI's existing Microsoft identity. No OAuth app registration
+/// or embedded browser flow is required: `az login` handles interactive MFA.
+/// GUI apps launched from Finder do not inherit Homebrew's shell PATH.
+fn azure_cli_token_command() -> String {
+    let az = ["/opt/homebrew/bin/az", "/usr/local/bin/az", "/usr/bin/az"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or("az");
+    format!(
+        "{az} account get-access-token --resource https://database.windows.net/ --query accessToken --output tsv"
+    )
 }
 
 fn encryption(mode: SslMode) -> EncryptionLevel {
@@ -1008,14 +1027,36 @@ impl Connection {
     /// first attempt, and reaching it is what the words mean: a second attempt
     /// that negotiates nothing, for a server that cannot encrypt at all.
     fn sign_in(&self) -> Result<Session, DbError> {
+        let entra = self.server.properties.sql_server_authentication
+            == SqlServerAuthentication::Entra;
+        // Never send an Entra bearer token over a connection whose server
+        // identity has not been verified. VerifyCa checks the host too here.
+        if entra && !matches!(self.server.sslmode, SslMode::VerifyCa | SslMode::VerifyFull) {
+            return Err(plain_error(
+                "Microsoft Entra authentication requires TLS Verify Full (or Verify CA).".into(),
+            ));
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| plain_error(format!("Could not start the connection: {error}")))?;
 
         let dial = self.tunnel.as_deref().map(Tunnel::dial).transpose()?;
+        let mut credentials = self.server.clone();
+        if entra && credentials.password_command.is_none() {
+            // Reuse the existing short-lived credential runner, which also
+            // handles reconnects and cancelled sessions. Zero expiry means a
+            // new token is acquired on every login; Azure CLI caches its own
+            // account's refresh token and honours MFA.
+            credentials.password.clear();
+            credentials.password_command = Some(PasswordCommand {
+                command: azure_cli_token_command(),
+                expires: 0,
+            });
+        }
+        let password = credentials.login_password(Engine::SqlServer)?.into_owned();
         let signing_in = ServerConfig {
-            password: self.server.login_password(Engine::SqlServer)?.into_owned(),
+            password,
             ..self.server.clone()
         };
         let attempt =
@@ -3991,6 +4032,20 @@ mod tests {
             error.contains("encrypt") && error.contains("SQL Server"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn entra_mode_selects_the_tiberius_token_authentication() {
+        let mut server = ServerConfig {
+            user: "ignored@example.com".into(),
+            password: "example-access-token".into(),
+            ..ServerConfig::default()
+        };
+        let sql_config = format!("{:?}", config(&server, EncryptionLevel::Required));
+        assert!(sql_config.contains("SqlServer"), "{sql_config}");
+        server.properties.sql_server_authentication = SqlServerAuthentication::Entra;
+        let entra_config = format!("{:?}", config(&server, EncryptionLevel::Required));
+        assert!(entra_config.contains("AADToken"), "Entra mode must use AADToken");
     }
 
     #[test]
