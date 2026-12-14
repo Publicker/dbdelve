@@ -1,7 +1,7 @@
 # SQL Server
 
-DBDelve speaks to SQL Server 2017 or later (and Azure SQL) over TDS, signing in
-with a SQL login: a username and a password. This page is what you need to know
+DBDelve speaks to SQL Server 2017 or later (and Azure SQL) over TDS, using
+either a SQL login or a Microsoft Entra access token acquired from Azure CLI. This page is what you need to know
 before filling in the form, and what behaves differently from the other
 engines.
 
@@ -19,9 +19,51 @@ sqlserver://user:password@db.example.com/database
 Percent-encode anything in the userinfo that a URL reserves, such as `@` in a
 username. `sslmode` and `sslrootcert` are the only parameters accepted.
 
-Windows (integrated) authentication, Azure AD / Entra sign-in and named
-instances reached through SQL Browser are not supported. For a named instance,
-give its port.
+### Microsoft Entra authentication (Azure SQL)
+
+In the SQL Server connection form, open **Driver properties** and enter:
+
+```text
+authentication = entra
+```
+
+Set **Host** to `your-server.database.windows.net`, **Database** to the
+Azure SQL database, and **TLS** to **Verify Full**. Username and Password can
+be left empty. Entra authentication requires certificate and hostname
+verification, so the weaker TLS modes are intentionally refused.
+
+This mode **does not register or require a new OAuth application**. Install
+[Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli-macos)
+and sign in once with your existing Microsoft Entra account:
+
+```sh
+brew install azure-cli
+az login
+az account set --subscription '<subscription-name-or-id>'  # only when needed
+```
+
+If a tenant isn't selected correctly, use `az login --tenant <tenant-id>`.
+The Azure SQL principal must already have database access, and Azure SQL
+firewall/network settings must allow the connection. When DBDelve connects or
+reconnects, it runs Azure CLI to acquire a token for
+`https://database.windows.net/`, then passes that token to Tiberius. Azure
+CLI handles MFA and token caching; DBDelve doesn't persist the access token.
+On macOS, the built-in command finds Homebrew's `az` at either standard path
+so an app launched from Finder can work without a shell PATH.
+
+For advanced use, you can set **Password command** to your own command that
+prints an Azure SQL access token. In Entra mode DBDelve treats its output as a
+bearer token, not as a SQL password. Set **Expires after** to 0 (or leave it
+blank) to reacquire the token for each new login. Do not enter a literal
+token in the Password field: the built-in Azure CLI mode ignores it. No token
+is written to the profile or Keychain.
+
+The default remains SQL username/password authentication. To explicitly
+return to it, remove the `authentication` line from Driver properties or set
+`authentication = sql_server`.
+
+Windows (integrated) authentication and named instances reached through SQL
+Browser are not supported. For a named instance, give its port.
 
 The development container:
 
